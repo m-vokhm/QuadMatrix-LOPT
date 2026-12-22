@@ -11,3 +11,10 @@ application.
 If this library is ever decoupled from the project which still requires this
 functionality, the interface can be easily extracted
 into a standalone API module or included into the project.
+
+#### Version 1.0.0
+
+Includes all the changes of [QuadMatrix 1.1.1](https://github.com/m-vokhm/QuadMatrix/releases/tag/v1.1.1)
+(see [CHANGES.md](CHANGES.md)): Quadruple 1.7.0, support for `QuadValue`, faster multiplication,
+stricter checks of the arguments. The client delegate works as before; the progress of the multiplication
+of `DoubleMatrix` is counted with the new algorithm (5 operations per element of each row of the factor).

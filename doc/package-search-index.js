@@ -1,1 +1,1 @@
-packageSearchIndex = [{"l":"All Packages","u":"allpackages-index.html"},{"l":"com.mvohm.quadmatrix"}];updateSearchResults();
+packageSearchIndex = [{"l":"All Packages","u":"allpackages-index.html"},{"l":"com.mvohm.quadmatrix"},{"l":"com.mvohm.quadmatrix.api"}];updateSearchResults();
