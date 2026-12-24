@@ -12,6 +12,14 @@ If this library is ever decoupled from the project which still requires this
 functionality, the interface can be easily extracted
 into a standalone API module or included into the project.
 
+#### Version 1.1.0
+
+Includes all the changes of [QuadMatrix 1.2.3](https://github.com/m-vokhm/QuadMatrix/releases/tag/v1.2.3)
+(see [CHANGES.md](CHANGES.md)): parallel computations, faster and more accurate iterative refinement,
+the fixes of the accurate solutions, Quadruple 1.7.1. The client delegate works as before, but the operations
+performed in parallel report their progress from several threads (the calls of the delegate are synchronized);
+`Matrix.setParallelismThreshold(Integer.MAX_VALUE)` makes all the computations run in the calling thread.
+
 #### Version 1.0.0
 
 Includes all the changes of [QuadMatrix 1.1.1](https://github.com/m-vokhm/QuadMatrix/releases/tag/v1.1.1)

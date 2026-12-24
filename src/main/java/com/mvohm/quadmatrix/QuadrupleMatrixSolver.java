@@ -18,8 +18,11 @@
 
 package com.mvohm.quadmatrix;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import com.mvohm.quadmatrix.Matrix.ErrorCodes;
 import com.mvohm.quadmatrix.api.ClientDelegate;
+import com.mvohm.quadruple.QuadMath;
 import com.mvohm.quadruple.Quadruple;
 
 import static com.mvohm.quadmatrix.Util.*;
@@ -27,6 +30,7 @@ import static com.mvohm.quadmatrix.Util.*;
 
 
 class QuadrupleMatrixSolver extends MatrixSolver {
+
   // TODO_for_next_release 2023-05-27 11:10:12 Reorder methods accordingly with their usage
 
   private static ClientDelegate clientDelegate = ClientDelegate.NO_OP;
@@ -56,6 +60,9 @@ class QuadrupleMatrixSolver extends MatrixSolver {
   private Quadruple determinant = Quadruple.nan();      // Unless already computed
   private Quadruple norm;
 
+
+
+
   QuadrupleMatrixSolver(Quadruple[][] matrix, boolean needToScale) {
     this.size = matrix.length;
     this.matrix = matrix;
@@ -83,6 +90,7 @@ class QuadrupleMatrixSolver extends MatrixSolver {
   private static final double PERCENTAGE_STEP = 5.0;  // Report progress after every 5%
 
   private long scaleOpCount;
+
 
 
   /* *******************************************************************************
@@ -144,8 +152,8 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     clientDelegate.sayDone();
     return result;
   }
-  
-  
+
+
   Quadruple[][] doSolve(Quadruple[][] matrixB) {
     if (luDecompositionError)
       throwNonInvertibleError();
@@ -161,37 +169,37 @@ class QuadrupleMatrixSolver extends MatrixSolver {
 
     // Copy right hand side with pivoting and scaling
     final Quadruple[][] matrixX = scaleAndPermute(matrixB, pivot); // Spoils matrixB, and returns a new array
+    doneOps.set(opCount);                                          // The threads solving the columns add their operations
+    // The columns of X are independent of each other
+    Parallel.forEachRange(size, 0, size, (from, to) -> solveColumns(matrixX, from, to));
+    return matrixX;
+  }
 
+  /** Solves {@code L * U * X = Y} for the columns of X from {@code from} (inclusive) to {@code to} (exclusive) */
+  private void solveColumns(Quadruple[][] matrixX, int from, int to) {
+    final Quadruple product = new Quadruple();
     // Solve L*Y = B(piv,:)
     for (int k = 0; k < size; k++) {
       for (int i = k + 1; i < size; i++) {
-        for (int j = 0; j < size; j++) {
-          matrixX[i][j].subtract(Quadruple.multiply(matrixX[k][j], luDecomposition[i][k]));
+        for (int j = from; j < to; j++) {
+          matrixX[i][j].subtract(product.assign(matrixX[k][j]).multiply(luDecomposition[i][k]));
         }
       }
-      opCount += (size - k - 1) * size;
-      if (opCount > nextOpsThreshold) {
-        updateProgress(opCount, size);
-      }
+      addDoneOps((long)(size - k - 1) * (to - from), size);
     }
 
     // Solve U * X = Y;
     for (int k = size - 1; k >= 0; k--) {
-      for (int j = 0; j < size; j++) {
+      for (int j = from; j < to; j++) {
         matrixX[k][j].divide(luDecomposition[k][k]);
       }
       for (int i = 0; i < k; i++) {
-        for (int j = 0; j < size; j++) {
-          matrixX[i][j].subtract(Quadruple.multiply(matrixX[k][j], luDecomposition[i][k]));
+        for (int j = from; j < to; j++) {
+          matrixX[i][j].subtract(product.assign(matrixX[k][j]).multiply(luDecomposition[i][k]));
         }
       }
-      opCount += size * size;
-      if (opCount > nextOpsThreshold) {
-        updateProgress(opCount, size);
-      }
+      addDoneOps((long)size * (to - from), size);
     }
-
-    return matrixX;
   }
 
   /* ********************************************************************************
@@ -245,28 +253,27 @@ class QuadrupleMatrixSolver extends MatrixSolver {
 
   Quadruple[][] multiply(Quadruple[][] factor) {
 
-    long opCount = 0;
     if (size > 10) {
       clientDelegate.sayStarting(MULTIPLICATION_NAME);
       initProgressTracking(MULTIPLICATION_OPS_PER_M, size);
     }
+    doneOps.set(0);                       // The threads computing the rows add their operations
 
     // The columns of the factor become rows, so that the inner loop goes along two arrays, with fewer cache misses
     final Quadruple[][] transposed = transpose(factor);
     final Quadruple[][] product = new Quadruple[size][size];
-    final Quadruple[] prodVector = new Quadruple[size];
-    for (int i = 0; i < size; i++) {
-      for (int j = 0; j < size; j++) {
-        for (int k = 0; k < size; k++) {
-          prodVector[k] = Quadruple.multiply(matrix[i][k], transposed[j][k]);
+    Parallel.forEachRange(size, 0, size, (from, to) -> {
+      final Quadruple[] prodVector = new Quadruple[size];
+      for (int i = from; i < to; i++) {
+        for (int j = 0; j < size; j++) {
+          for (int k = 0; k < size; k++) {
+            prodVector[k] = Quadruple.multiply(matrix[i][k], transposed[j][k]);
+          }
+          product[i][j] = sumOfVector(prodVector);
         }
-        product[i][j] = sumOfVector(prodVector);
-        opCount += sumOpCount + size;
-        if (opCount > nextOpsThreshold) {
-          updateProgress(opCount, size);
-        }
+        addDoneOps(5L * size * size, size);    // For each element, size multiplications and 4 * size operations of the sum
       }
-    }
+    });
 
     clientDelegate.sayDone();
     return product;
@@ -353,8 +360,9 @@ class QuadrupleMatrixSolver extends MatrixSolver {
   /*** Private methods ******************************************************************
   /**************************************************************************************/
 
-  private static final double MIN_CORRECTION_FACTOR = 1.0 / 8;
   private static final int MAX_REFINEMENT_ITERATIONS = 20;
+  /** The refinement stops when the correction becomes less than this part of the solution, the relative precision of {@code Quadruple} */
+  private static final double REFINEMENT_EPSILON = 0x1p-129;
 
   /**
    * @param vector
@@ -487,59 +495,92 @@ class QuadrupleMatrixSolver extends MatrixSolver {
   }
 
   /**
-   * Iteratively refines the last found solution while the iteration count doesn't exceed
-   * {@code iterationsToDo} and iterations continue to improve the accuracy.
-   * The refined solution can be obtained via {@linkplain #getSolution()},
-   * @return the number of iterations actually done
+   * Iteratively refines the last found solution.
+   * At each iteration, the residual {@code A * x - b} is computed with about twice the precision of {@code Quadruple}
+   * (see {@link DotProduct}), and the solution of the system with this residual is subtracted from the solution.
+   * The iterations stop when the correction becomes negligible (less than {@link #REFINEMENT_EPSILON} of the solution),
+   * or when it decreases less than twice in comparison with the previous one, i.e. further iterations would gain little.
+   * If the correction doesn't decrease at all (the matrix is too ill-conditioned for the refinement), it is not applied.
+   * The refined solution can be obtained via {@linkplain #getSolution()}.
    */
   private void refine() {
-    Quadruple[] bestSolution = solution;
-    Quadruple[] deltaX = null;               // It will be filled by the result of the solution at the next iteration
-    Quadruple bestError = Quadruple.positiveInfinity();
-    double correctionFactor = 1.0;
-    final int iterationsToDo = MAX_REFINEMENT_ITERATIONS;
-
-    for (int i = 0; i < iterationsToDo; i++) {
-      final Quadruple[] computedVector = multiply(solution);
-      final Quadruple[] deltaB = subtractVectors(computedVector, vector);  // B1 - B0
-      final Quadruple currentError = findError(deltaB);
-
-      if (currentError.compareTo(bestError) < 0) { // The best solution so far
-        bestError = currentError;
-        bestSolution = solution;
-        if (i >= iterationsToDo || currentError.isZero()) {
-          return;
-        }
-      } else {
-        correctionFactor /= 2;
-        if (correctionFactor < MIN_CORRECTION_FACTOR || i >=  iterationsToDo) {
-          solution = bestSolution;
-          return;
-        }
-      }
-
-      deltaX = solve(deltaB);
-      solution = correctSolutionBy(solution, deltaX, correctionFactor);
+    double previousRatio = Double.POSITIVE_INFINITY;
+    for (int i = 0; i < MAX_REFINEMENT_ITERATIONS; i++) {
+      final Quadruple[] correction = solve(residual(solution));
+      final double ratio = correctionRatio(correction, solution);
+      // A correction that is not less than the solution means that the solution has no correct digits, so that
+      // the refinement can't converge, or that the correction itself is noise, which happens beyond the limits
+      // of the applicability of the method; in both cases it's useless or harmful
+      if (!(ratio < previousRatio) || ratio >= 1)   // Doesn't converge, or NaN, or the correction is too large
+        return;
+      for (int j = 0; j < size; j++)
+        solution[j].subtract(correction[j]);
+      if (ratio <= REFINEMENT_EPSILON || ratio > previousRatio / 2)
+        return;
+      previousRatio = ratio;
     }
   }
 
+  /** Computes the residual {@code A * x - b}, where {@code A} is the matrix and {@code b} is the vector of the last solved system */
+  private Quadruple[] residual(Quadruple[] x) {
+    final Quadruple[] result = new Quadruple[size];
+    final DotProduct dotProduct = new DotProduct();
+    for (int i = 0; i < size; i++) {
+      dotProduct.startWith(vector[i]);
+      for (int k = 0; k < size; k++)
+        dotProduct.add(matrix[i][k], x[k]);
+      result[i] = dotProduct.value();
+    }
+    return result;
+  }
 
   /**
-   * Subtracts elements of the subtrahend from corresponding elements of the minuend
-   * @return minuend with the new values of the elements
+   * Computes {@code -c + sum(a[k] * b[k])} with about twice the precision of {@code Quadruple}:
+   * the rounding error of each product is found exactly with {@code QuadMath.fma()},
+   * and the errors of the additions are found exactly with the TwoSum algorithm (the algorithm Dot2 of Ogita, Rump and Oishi).
+   * The instances are reused, so that no memory is allocated for the intermediate results, except the results of {@code fma()}.
    */
-  private static Quadruple[] subtractVectors(Quadruple[] minuend, Quadruple[] subtrahrend) {
-    for (int i = 0; i < minuend.length; i++)
-      minuend[i].subtract(subtrahrend[i]);
-    return minuend;
+  private static final class DotProduct {
+    private final Quadruple sum = new Quadruple(), error = new Quadruple(), product = new Quadruple(),
+                            t = new Quadruple(), z = new Quadruple(), w = new Quadruple();
+
+    /** Starts a new sum, with the initial value {@code -c} */
+    void startWith(Quadruple c) {
+      sum.assign(c).negate();
+      error.assign(0L);
+    }
+
+    void add(Quadruple a, Quadruple b) {
+      product.assign(a).multiply(b);
+      error.add(QuadMath.fma(a, b, w.assign(product).negate()));    // The exact error of the product
+      t.assign(sum).add(product);
+      z.assign(t).subtract(sum);
+      error.add(sum.subtract(w.assign(t).subtract(z)))              // The exact error of the sum: (sum - (t - z)) + (product - z)
+           .add(product.subtract(z));
+      sum.assign(t);
+    }
+
+    Quadruple value() {
+      return new Quadruple(sum).add(error);
+    }
   }
 
-  private static Quadruple findError(Quadruple[] deviations) {
-    final Quadruple mse = new Quadruple();
-    for (final Quadruple d: deviations) {
-      mse.add(Quadruple.multiply(d, d));
+  /** The ratio of the greatest absolute value of the correction to the greatest absolute value of the solution */
+  private static double correctionRatio(Quadruple[] correction, Quadruple[] solution) {
+    Quadruple maxCorrection = new Quadruple(), maxSolution = new Quadruple();
+    for (int i = 0; i < solution.length; i++) {
+      if (correction[i].isNaN())
+        return Double.NaN;
+      if (correction[i].compareMagnitudeTo(maxCorrection) > 0)
+        maxCorrection = correction[i];
+      if (solution[i].compareMagnitudeTo(maxSolution) > 0)
+        maxSolution = solution[i];
     }
-    return mse;
+    return ratio(maxCorrection, maxSolution);
+  }
+
+  private static double ratio(Quadruple correction, Quadruple solution) {
+    return correction.isZero() ? 0 : Quadruple.divide(correction, solution).abs().doubleValue();
   }
 
   private Quadruple[] solve(Quadruple[] deltaB) {
@@ -547,19 +588,6 @@ class QuadrupleMatrixSolver extends MatrixSolver {
       return solveLUInternally(deltaB);
     else
       return solveCholeskyInternally(deltaB);
-  }
-
-  /**
-   * Subtracts elements of the {@code errors} each multiplied by {@code correctionFactor}
-   * from corresponding elements of the the previous solution
-   * @return the previous solution with the corrected values
-   */
-  private static Quadruple[] correctSolutionBy(Quadruple[] prevSolution, Quadruple[] errors, double correctionFactor) {
-    final Quadruple[] result = new Quadruple[errors.length];
-    for (int i = 0; i < errors.length; i++) {
-      result[i] = Quadruple.subtract(prevSolution[i], Quadruple.multiply(errors[i], correctionFactor));
-    }
-    return result;
   }
 
   private static Quadruple[] multiplyElements(Quadruple[] a, Quadruple[] b) {
@@ -580,11 +608,8 @@ class QuadrupleMatrixSolver extends MatrixSolver {
       c = Quadruple.subtract(t, sum).subtract(y);
       sum = t;
     }
-    sumOpCount = 4 * vector.length;
     return sum;
   }
-
-  private static long sumOpCount;
 
   private long scaleAndDecompose() {
     long opCount = scaleMatrix(); // creates luDecomposition and a scaled copy of matrix
@@ -592,67 +617,68 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     return opCount;
   }
 
+  /**
+   * Solves the system {@code A * X = B} and refines the solution iteratively, the same way as {@link #refine()} does it
+   * for a vector. The corrections are compared column by column, and the greatest ratio of the correction
+   * to the solution decides when to stop.
+   */
   Quadruple[][] solveAccurately(Quadruple[][] matrixB) {
-    Quadruple[][] matrixX = solve(deepCopyOf(matrixB));
-
-    Quadruple[][] deltaX = null;
-    Quadruple[][] bestSolution = matrixX;
-    Quadruple bestError = Quadruple.positiveInfinity();
-    double correctionFactor = 1.0;
-    final double min_correction_factor =  // 1.0/16;
-                                    1.0/8;
-
-    final int iterationsToDo = 20;
-    for (int i = 0; i < iterationsToDo; i++) {
-      final Quadruple[][] matrixB_1 = multiply(matrixX);
-      final Quadruple currentError = subtractBfromA(matrixB_1, matrixB);
-
-      if (currentError.compareTo(bestError) < 0) {
-        bestError = currentError;
-        bestSolution = matrixX;
-        if (i >= iterationsToDo || currentError.isZero()) {
-          return bestSolution;
-        }
-      } else {
-        correctionFactor /= 2;
-        if (correctionFactor < min_correction_factor || i >=  iterationsToDo) {
-          return bestSolution;
-        }
-      }
-
-      deltaX = solve(matrixB_1);
-      matrixX = subtractMatrices(matrixX, deltaX, correctionFactor);
+    final Quadruple[][] matrixX = solve(deepCopyOf(matrixB));
+    double previousRatio = Double.POSITIVE_INFINITY;
+    for (int i = 0; i < MAX_REFINEMENT_ITERATIONS; i++) {
+      final Quadruple[][] correction = solve(residual(matrixX, matrixB));
+      final double ratio = correctionRatio(correction, matrixX);
+      if (!(ratio < previousRatio))                 // Doesn't converge, or NaN
+        break;
+      for (int j = 0; j < size; j++)
+        for (int k = 0; k < size; k++)
+          matrixX[j][k].subtract(correction[j][k]);
+      if (ratio <= REFINEMENT_EPSILON || ratio > previousRatio / 2)
+        break;
+      previousRatio = ratio;
     }
-
     return matrixX;
   }
 
-  /**
-   * Subtracts subtrahend from minuend and computes the MSE of the difference D as sqrt(sum(D[i][j]^2)/N)
-   * @param minuend
-   * @param subtrahend
-   * @return
-   */
-  private static Quadruple subtractBfromA(Quadruple[][] minuend, Quadruple[][] subtrahend) {
-    final int size = minuend.length;
-    final Quadruple mse = new Quadruple();
-    for (int i = 0; i < size; i++) {
-      for (int j = 0; j < size; j++) {
-        final Quadruple d = minuend[i][j].subtract(subtrahend[i][j]);
-        mse.add(Quadruple.multiply(d, d));
+  /** Computes the residual {@code A * X - B} with about twice the precision of {@code Quadruple}, see {@link DotProduct} */
+  private Quadruple[][] residual(Quadruple[][] matrixX, Quadruple[][] matrixB) {
+    // The columns of X become rows, so that the inner loop goes along two arrays, with fewer cache misses
+    final Quadruple[][] transposed = transpose(matrixX);
+    final Quadruple[][] result = new Quadruple[size][size];
+    Parallel.forEachRange(size, 0, size, (from, to) -> {
+      final DotProduct dotProduct = new DotProduct();
+      for (int i = from; i < to; i++) {
+        for (int j = 0; j < size; j++) {
+          dotProduct.startWith(matrixB[i][j]);
+          for (int k = 0; k < size; k++)
+            dotProduct.add(matrix[i][k], transposed[j][k]);
+          result[i][j] = dotProduct.value();
+        }
       }
-    }
-    return mse.divide(size * size).sqrt();
+    });
+    return result;
   }
 
-  private static Quadruple[][] subtractMatrices(Quadruple[][] minuend, Quadruple[][] subtrahend, double correctionFactor) {
-    final int size = minuend.length;
-    for (int i = 0; i < size; i++) {
+  /** The greatest over the columns ratio of the greatest absolute value of the correction to that of the solution */
+  private static double correctionRatio(Quadruple[][] correction, Quadruple[][] solution) {
+    final int size = solution.length;
+    final Quadruple[] maxCorrections = new Quadruple[size], maxSolutions = new Quadruple[size];
+    final Quadruple zero = new Quadruple();
+    java.util.Arrays.fill(maxCorrections, zero);
+    java.util.Arrays.fill(maxSolutions, zero);
+    for (int i = 0; i < size; i++)
       for (int j = 0; j < size; j++) {
-        minuend[i][j].subtract(Quadruple.multiply(subtrahend[i][j], correctionFactor));
+        if (correction[i][j].isNaN())
+          return Double.NaN;
+        if (correction[i][j].compareMagnitudeTo(maxCorrections[j]) > 0)
+          maxCorrections[j] = correction[i][j];
+        if (solution[i][j].compareMagnitudeTo(maxSolutions[j]) > 0)
+          maxSolutions[j] = solution[i][j];
       }
-    }
-    return minuend;
+    double result = 0;
+    for (int j = 0; j < size; j++)
+      result = Math.max(result, ratio(maxCorrections[j], maxSolutions[j]));
+    return result;
   }
 
   /* *****************************************************************************
@@ -686,17 +712,12 @@ class QuadrupleMatrixSolver extends MatrixSolver {
       final Quadruple[] row_i = luDecomposition[i];
       if (!row_i[i].isZero()) { // To compute some threshold here?
         final Quadruple row_i_i = Quadruple.one().divide(row_i[i]);
-
-        for (int j = i + 1; j < size; j++) {
-          final Quadruple[] row_j = luDecomposition[j];
-          if (!row_j[i].isZero()) {
-            final Quadruple row_j_i = row_j[i].multiply(row_i_i);
-            for (int k = i + 1; k < size; k++) {
-              row_j[k].subtract(Quadruple.multiply(row_i[k], row_j_i));
-            }
+        for (int j = i + 1; j < size; j++)            // The rows to eliminate in, as eliminate() does
+          if (!luDecomposition[j][i].isZero())
             cc += size - i - 1;
-          }
-        }
+        final int column = i;
+        // The rows below the i-th are independent of each other
+        Parallel.forEachRange(size, i + 1, size, (from, to) -> eliminate(row_i, row_i_i, column, from, to));
       } else {
         throwNonInvertibleError();
       }
@@ -708,37 +729,82 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     return opCount;
   }
 
+  /** Subtracts the multiples of the given row from the rows of {@code luDecomposition} from {@code from} (inclusive) to {@code to} (exclusive) */
+  private void eliminate(Quadruple[] row_i, Quadruple row_i_i, int i, int from, int to) {
+    final Quadruple product = new Quadruple();
+    for (int j = from; j < to; j++) {
+      final Quadruple[] row_j = luDecomposition[j];
+      if (!row_j[i].isZero()) {
+        final Quadruple row_j_i = row_j[i].multiply(row_i_i);
+        for (int k = i + 1; k < size; k++) {
+          row_j[k].subtract(product.assign(row_i[k]).multiply(row_j_i));
+        }
+      }
+    }
+  }
+
+  /**
+   * Cholesky decomposition, column by column: the diagonal element of the column first, then the elements below it,
+   * which are independent of each other and are computed in parallel for large matrices.
+   * Each element is computed by the same operations in the same order as in the row-by-row algorithm,
+   * and the errors are detected in the same order: an asymmetry of a row is reported instead of its diagonal element.
+   */
   private long decomposeCholesky() {
     choleskyDecomposition = new Quadruple[size][size];   // If we are here, decomosition == null (called from within if statement)
     long opCount = 0;
-
+    final int asymmetricRow = firstAsymmetricRow();
+    final Quadruple[] sums2 = new Quadruple[size];        // The sums of the squares of the found elements of each row
     for (int i = 0; i < size; i++) {
-      final Quadruple sum2 = new Quadruple();
-      for (int j = 0; j < i; j++) {
-        if (matrix[i][j].compareTo(matrix[j][i]) != 0)
-          throwCholeskyError(ErrorCodes.ASYMMETRIC);
+      sums2[i] = new Quadruple();
+      for (int j = 0; j <= i; j++)                        // Row by row, so that the elements of a row are close in memory:
+        choleskyDecomposition[i][j] = new Quadruple();    // it is faster for large matrices
+    }
 
-        final Quadruple sum = new Quadruple();
-        for (int k = 0; k < j; k++)
-          sum.add(Quadruple.multiply(choleskyDecomposition[i][k], choleskyDecomposition[j][k]));
+    for (int j = 0; j < size; j++) {
+      if (j == asymmetricRow)
+        throwCholeskyError(ErrorCodes.ASYMMETRIC);
 
-        final Quadruple s = choleskyDecomposition[i][j] = Quadruple.subtract(matrix[i][j], sum).divide(choleskyDecomposition[j][j]);
-        sum2.add(Quadruple.multiply(s, s));
-      }
-
-      opCount += i * (i + 1) / 2;
-      if (opCount > nextOpsThreshold) {
-        updateProgress(opCount, size);
-      }
-
-      final Quadruple dd = Quadruple.subtract(matrix[i][i], sum2);
+      final Quadruple dd = Quadruple.subtract(matrix[j][j], sums2[j]);
       if (dd.isNegative() || dd.isInfinite() || dd.isNaN()) {
         throwCholeskyError(ErrorCodes.NON_SPD);
       }
 
-      choleskyDecomposition[i][i] = dd.sqrt();
+      choleskyDecomposition[j][j].assign(dd).sqrt();
+      final int column = j;
+      Parallel.forEachRange(size, j + 1, size, (from, to) -> choleskyColumn(column, sums2, from, to));
+
+      // The elements below the diagonal take j products each; the sum over the columns is the same
+      // as the sum of i * (i + 1) / 2 over the rows, counted by the row-by-row algorithm
+      opCount += (long)(size - j - 1) * (j + 1);
+      if (opCount > nextOpsThreshold) {
+        updateProgress(opCount, size);
+      }
     }
     return opCount;
+  }
+
+  /** The index of the first row that differs from the corresponding column to the left of the diagonal, or size if none */
+  private int firstAsymmetricRow() {
+    for (int i = 0; i < size; i++)
+      for (int j = 0; j < i; j++)
+        if (matrix[i][j].compareTo(matrix[j][i]) != 0)
+          return i;
+    return size;
+  }
+
+  /** Computes the elements of the given column of the Cholesky decomposition in the rows from {@code from} to {@code to} */
+  private void choleskyColumn(int column, Quadruple[] sums2, int from, int to) {
+    final Quadruple[] row_j = choleskyDecomposition[column];
+    final Quadruple product = new Quadruple();
+    for (int i = from; i < to; i++) {
+      final Quadruple[] row_i = choleskyDecomposition[i];
+      final Quadruple sum = new Quadruple();
+      for (int k = 0; k < column; k++)
+        sum.add(product.assign(row_i[k]).multiply(row_j[k]));
+
+      final Quadruple s = row_i[column].assign(matrix[i][column]).subtract(sum).divide(row_j[column]);
+      sums2[i].add(product.assign(s).multiply(s));
+    }
   }
 
   /**
@@ -774,7 +840,7 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     } else {
       for (int i = 0; i < size; i++) {
         rowScales[i] = Quadruple.one();
-        luDecomposition[i] = matrix[i].clone() ;
+        luDecomposition[i] = deepCopyOf(matrix[i]);    // New instances: the decomposition modifies them in place
       }
     }
     return opCount;
@@ -845,11 +911,14 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     return result;
   }
 
- /* Send messages about the progress to the ckient */
+
+ /* Send messages about the progress to the client */
 
   private static long expectedTotalOps;
-  private static long nextOpsThreshold;
+  private static volatile long nextOpsThreshold;        // Read without synchronization by the threads that add operations
   private static long opsPerPercentageStep;
+  /** The operations done since the start of an operation performed by several threads, see {@link #addDoneOps(long, int)} */
+  private static final AtomicLong doneOps = new AtomicLong();
 
   /**
    * Initializes parameters required for progress tracking.
@@ -862,7 +931,7 @@ class QuadrupleMatrixSolver extends MatrixSolver {
    *        given matrix operation on a 100×100 matrix, divided by 1,000,000,000,
    *        and specific to the operation type
    */
-  private static void initProgressTracking(double opsPerM, long size) {
+  private static synchronized void initProgressTracking(double opsPerM, long size) {
     if (size > 10) {
       expectedTotalOps = (long)(opsPerM * size * size * size);
       nextOpsThreshold = (long)(expectedTotalOps * PERCENTAGE_STEP / 100.0); // Assuming
@@ -875,13 +944,15 @@ class QuadrupleMatrixSolver extends MatrixSolver {
    * performed so far. If the configured threshold is exceeded, the client is
    * notified about the current progress, and a new threshold is computed for
    * the next notification.
+   * <br>Synchronized, since it may be called by several threads of a parallel operation;
+   * the calls with the numbers of operations that are already reported are ignored.
    *
    * @param doneOps
    *        the number of elementary operations performed since the beginning
    *        of the long-running operation
-   * @param size TODO
+   * @param size the size of the matrix
    */
-  private static void updateProgress(long doneOps, int size) {
+  private static synchronized void updateProgress(long doneOps, int size) {
     if (size > 10 && doneOps >= nextOpsThreshold) {
       final double donePercent = 100.0 * doneOps / expectedTotalOps;
       clientDelegate.showPercent(donePercent);
@@ -891,5 +962,16 @@ class QuadrupleMatrixSolver extends MatrixSolver {
     }
   }
 
+  /**
+   * Adds the given number of operations to those done since the start of an operation performed by several threads,
+   * see {@link Parallel}, and notifies the client if the next threshold is exceeded.
+   * Before the operation, {@link #doneOps} must be set to the number of the operations already done
+   */
+  private static void addDoneOps(long ops, int size) {
+    final long done = doneOps.addAndGet(ops);
+    if (done > nextOpsThreshold) {
+      updateProgress(done, size);
+    }
+  }
 
 }

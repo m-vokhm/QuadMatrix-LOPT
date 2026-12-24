@@ -47,6 +47,14 @@ import com.mvohm.quadruple.Quadruple;
  * throw {@link IllegalArgumentException}. The same types are accepted as scalar factors by {@linkplain #multiply(Number)}.
  * The results are available as {@code QuadValue}s as well, see {@linkplain #getQuadValueData()},
  * {@linkplain #getQuadValueSolution()} and alike.
+ * <p>
+ * The iterative refinement used by the accurate methods converges if the condition number of the matrix is less
+ * than about the reciprocal of the relative precision of the type (about 10<sup>15</sup> for {@code DoubleMatrix},
+ * 10<sup>38</sup> for {@code QuadrupleMatrix}, 10<sup>p</sup> for {@code BigDecimalMatrix} with the precision of p digits);
+ * then the accurate solutions are usually the exact ones, correctly rounded.
+ * For worse conditioned matrices, no accuracy is guaranteed. The accurate methods don't apply corrections that are
+ * not less than the solution, but even so, in rare cases their results may be less accurate than those of the simple
+ * methods (when the simple solution happens to be more accurate than the condition number allows to expect).
  * <br>
  * @author M.Vokhmentev
  */
@@ -80,6 +88,39 @@ public abstract class Matrix {
 
   /** Used by private constructors of the subclasses. Creates an instance with empty fields. */
   Matrix() {
+  }
+
+//==== Parallelism ==============================
+
+  /**
+   * Sets the size of the matrix, starting from which the matrices of all the subclasses perform the most
+   * time-consuming operations in parallel, using the common {@link java.util.concurrent.ForkJoinPool}:
+   * LU-decomposition and Cholesky decomposition, solving the equations {@code A * X = B} and the inversion
+   * (both simple and accurate), and the multiplication by a matrix (for {@code DoubleMatrix}, the decompositions take
+   * too little time to gain from that and are always performed in a single thread). For matrices of smaller sizes,
+   * these operations are performed in a single thread.
+   * <br>The results don't depend on the number of threads: each element of the result is computed by the same
+   * operations in the same order. The other operations, including the forward and back substitutions
+   * of the vector solutions, are always performed in a single thread.
+   * <br>The default threshold is {@value Parallel#DEFAULT_THRESHOLD}. To perform all the operations in a single thread,
+   * set the threshold to {@link Integer#MAX_VALUE}.
+   * <br>The threshold is common for all the threads; the operations that have already started use the previous value.
+   * @param threshold the size of the matrix to start the parallel computations from,
+   * not less than {@value Parallel#MIN_THRESHOLD}, or a value not greater than 0 to set the default threshold
+   * @throws IllegalArgumentException if the threshold is greater than 0 and less than {@value Parallel#MIN_THRESHOLD}
+   * @see #getParallelismThreshold()
+   */
+  public static void setParallelismThreshold(int threshold) {
+    Parallel.setThreshold(threshold);
+  }
+
+  /**
+   * Returns the size of the matrix, starting from which the most time-consuming operations are performed in parallel.
+   * @return the size of the matrix, starting from which the most time-consuming operations are performed in parallel
+   * @see #setParallelismThreshold(int)
+   */
+  public static int getParallelismThreshold() {
+    return Parallel.getThreshold();
   }
 
 //==== Getting data =============================
